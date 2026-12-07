@@ -1,0 +1,199 @@
+name: Auto build and publish latest
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - "docs/**"
+      - "**/*.md"
+  workflow_dispatch:
+    inputs:
+      build_windows_portable:
+        description: Also build Windows NVIDIA portable .7z packages
+        required: false
+        default: true
+        type: boolean
+      release_tag:
+        description: Rolling GitHub Release tag (defaults to tag in version.json)
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: auto-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-frontend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      commit: ${{ steps.release.outputs.commit }}
+      short_commit: ${{ steps.release.outputs.short_commit }}
+      frontend_version: ${{ steps.release.outputs.frontend_version }}
+      app_version: ${{ steps.release.outputs.app_version }}
+    steps:
+      - name: Checkout build source
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+
+      - name: Collect release build metadata
+        id: release
+        env:
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag || '' }}
+        run: |
+          python - <<'PY'
+          import os
+          import subprocess
+          from mikazuki.frontend_release import load_release_info
+
+          release = load_release_info()
+          tag = os.environ.get("INPUT_RELEASE_TAG", "").strip() or release.tag
+          commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+          short_commit = commit[:7]
+          print(f"Build source commit: {commit}")
+          print(f"Rolling release target: {tag}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"tag={tag}\n")
+              output.write(f"commit={commit}\n")
+              output.write(f"short_commit={short_commit}\n")
+              output.write(f"frontend_version={release.frontend.version}\n")
+              output.write(f"app_version={release.version}\n")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as output:
+              output.write(f"MIKAZUKI_BUILD_COMMIT={commit}\n")
+          PY
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          package_json_file: frontend/package.json
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: pnpm install --frozen-lockfile
+
+      - name: Test frontend
+        working-directory: frontend
+        run: pnpm test
+
+      - name: Typecheck and build frontend
+        working-directory: frontend
+        run: pnpm run build
+
+      - name: Package frontend
+        run: python -m mikazuki.scripts.package_frontend_release --output release
+
+      - name: Upload frontend artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: frontend-release
+          path: |
+            release/frontend-dist.zip
+            release/frontend-dist.zip.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+          overwrite: true
+
+  publish-prerelease:
+    needs: build-frontend
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RELEASE_TAG: ${{ needs.build-frontend.outputs.tag }}
+      SOURCE_SHA: ${{ needs.build-frontend.outputs.commit }}
+      SHORT_SHA: ${{ needs.build-frontend.outputs.short_commit }}
+      FRONTEND_VERSION: ${{ needs.build-frontend.outputs.frontend_version }}
+      APP_VERSION: ${{ needs.build-frontend.outputs.app_version }}
+    steps:
+      - name: Checkout built commit
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.build-frontend.outputs.commit }}
+          fetch-depth: 1
+
+      - name: Download built frontend
+        uses: actions/download-artifact@v6
+        with:
+          name: frontend-release
+          path: release
+
+      - name: Verify artifact checksum
+        working-directory: release
+        run: sha256sum --check frontend-dist.zip.sha256
+
+      - name: Update rolling tag
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -f "$RELEASE_TAG" "$SOURCE_SHA"
+          git push origin "refs/tags/$RELEASE_TAG" --force
+
+      - name: Prepare release notes
+        run: |
+          COMMIT_SUBJECT="$(git log -1 --format=%s "$SOURCE_SHA")"
+          cat > release-notes.md <<EOF
+          Automated build from \`main\` commit \`${SHORT_SHA}\` (\`${SOURCE_SHA}\`).
+
+          - **Latest commit**: ${COMMIT_SUBJECT}
+          - **App version**: \`${APP_VERSION}\`
+          - **Frontend version**: \`${FRONTEND_VERSION}\`
+
+          ### Downloads
+          - **Prebuilt frontend**: \`frontend-dist.zip\` (plus \`frontend-dist.zip.sha256\`) — extract into \`frontend/dist/\`, or run \`python gui.py --force-frontend-download\`.
+          - **Windows portable packages**: \`lora-scripts_windows_portable_nvidia.7z\` (CUDA 13.0) and \`lora-scripts_windows_portable_nvidia_cu128.7z\` (CUDA 12.8) are uploaded automatically once the Windows build jobs finish.
+          EOF
+
+      - name: Publish rolling pre-release
+        run: |
+          if gh release view "$RELEASE_TAG" > /dev/null 2>&1; then
+            gh release edit "$RELEASE_TAG" \
+              --prerelease \
+              --title "Auto Build (${RELEASE_TAG})" \
+              --notes-file release-notes.md
+            gh release upload "$RELEASE_TAG" \
+              release/frontend-dist.zip \
+              release/frontend-dist.zip.sha256 \
+              --clobber
+          else
+            gh release create "$RELEASE_TAG" \
+              release/frontend-dist.zip \
+              release/frontend-dist.zip.sha256 \
+              --verify-tag \
+              --prerelease \
+              --title "Auto Build (${RELEASE_TAG})" \
+              --notes-file release-notes.md
+          fi
+
+  build-windows-portable:
+    needs: [build-frontend, publish-prerelease]
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.build_windows_portable }}
+    permissions:
+      contents: write
+    uses: ./.github/workflows/release-windows-portable.yml
+    with:
+      tag: ${{ needs.build-frontend.outputs.tag }}
+      source-sha: ${{ needs.build-frontend.outputs.commit }}

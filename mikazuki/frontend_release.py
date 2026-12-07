@@ -20,7 +20,7 @@ from typing import Callable, Iterator, Mapping, Optional, Protocol, Sequence
 from mikazuki.log import log
 
 
-DEFAULT_GITHUB_REPOSITORY = "Akegarasu/lora-scripts"
+DEFAULT_GITHUB_REPOSITORY = "RaNesthk/lora-scripts"
 DEFAULT_JIHULAB_PROJECT = "Akegarasu/lora-scripts"
 DEFAULT_JIHULAB_PACKAGE = "lora-scripts-frontend"
 DEFAULT_SOURCE = "github"
