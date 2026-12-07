@@ -12,6 +12,7 @@ from starlette.exceptions import HTTPException
 
 from mikazuki.app.api_v2 import router as api_v2_router
 from mikazuki.app.caption_api import router as caption_api_router
+from mikazuki.app.profiles_api import router as profiles_api_router
 from mikazuki.app.settings_api import router as settings_api_router
 from mikazuki.app.tag_editor_api import router as tag_editor_api_router
 from mikazuki.mcp.integration import MCPService
@@ -69,6 +70,7 @@ async def add_cache_control_header(request, call_next):
     return response
 
 app.include_router(api_v2_router, prefix="/api/v2")
+app.include_router(profiles_api_router, prefix="/api/v2/profiles")
 app.include_router(caption_api_router, prefix="/api/v2/caption")
 app.include_router(tag_editor_api_router, prefix="/api/v2/tag-editor")
 app.include_router(settings_api_router, prefix="/api/v2/settings")

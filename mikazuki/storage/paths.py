@@ -11,6 +11,10 @@ def runs_dir() -> Path:
     return app_root() / "config" / "runs"
 
 
+def profiles_dir() -> Path:
+    return app_root() / "config" / "profiles"
+
+
 def jobs_log_dir() -> Path:
     return app_root() / "logs" / "jobs"
 

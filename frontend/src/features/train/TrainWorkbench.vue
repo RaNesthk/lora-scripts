@@ -9,6 +9,8 @@ import {
   DataAnalysis,
   Document,
   Files,
+  FolderAdd,
+  FolderOpened,
   MagicStick,
   Monitor,
   Operation,
@@ -28,28 +30,35 @@ import ParamSearch from '@/components/ParamSearch.vue'
 import InfoHint from '@/components/InfoHint.vue'
 import ParameterHelp from '@/components/ParameterHelp.vue'
 import SegmentedControl from '@/components/SegmentedControl.vue'
-import type { ParamDefinition, ParamGroup } from '@/api/types'
+import type { ParamDefinition, ParamGroup, TrainingProfile, TrainingProfileSummary } from '@/api/types'
 import { useCatalogStore } from '@/stores/catalog'
 import { useDevicesStore } from '@/stores/devices'
 import { useDraftStore } from '@/stores/draft'
 import { useJobsStore } from '@/stores/jobs'
+import { useProfilesStore } from '@/stores/profiles'
 import CompileInspector from './components/CompileInspector.vue'
 import DatasetEditor from './components/DatasetEditor.vue'
+import ProfileManagerDrawer from './components/ProfileManagerDrawer.vue'
 import SamplePromptEditor from './components/SamplePromptEditor.vue'
+import SaveProfileDialog from './components/SaveProfileDialog.vue'
 
 const router = useRouter()
 const catalog = useCatalogStore()
 const devices = useDevicesStore()
 const draft = useDraftStore()
 const jobs = useJobsStore()
+const profiles = useProfilesStore()
 
 const searchVisible = ref(false)
 const inspectorVisible = ref(false)
+const profilesVisible = ref(false)
+const saveProfileVisible = ref(false)
 const activeSection = ref('runtime')
 const editorColumn = ref<HTMLElement | null>(null)
 const initialized = ref(false)
 const hydrating = ref(false)
 const savePending = ref(false)
+let pendingProfile: TrainingProfile | null = null
 const densityOptions = [
   { label: '常用参数', value: 'recommended' },
   { label: '全部参数', value: 'advanced' },
@@ -393,13 +402,26 @@ async function loadTrainerDraft(trainerId: string, restoreSaved = true) {
     if (version !== hydrationVersion || catalog.selectedTrainerId !== trainerId) return
     const definitions = completeDefinitionsFor(trainerId)
     if (!definitions.length) return
-    draft.resetForTrainer(
-      definitions,
-      trainerId,
-      catalog.manifestHash,
-      restoreSaved,
-      catalog.selectedTrainer?.datasetDefaults ?? {},
-    )
+    if (pendingProfile && pendingProfile.trainerId === trainerId) {
+      const profileToApply = pendingProfile
+      pendingProfile = null
+      draft.applyDraft(
+        definitions,
+        profileToApply.draft,
+        catalog.manifestHash,
+        catalog.selectedTrainer?.datasetDefaults ?? {},
+      )
+      persistTrainerDraft(trainerId)
+      profiles.activeProfileId = profileToApply.id
+    } else {
+      draft.resetForTrainer(
+        definitions,
+        trainerId,
+        catalog.manifestHash,
+        restoreSaved,
+        catalog.selectedTrainer?.datasetDefaults ?? {},
+      )
+    }
   } finally {
     if (version === hydrationVersion) hydrating.value = false
   }
@@ -568,11 +590,160 @@ async function resetDraft() {
   ElMessage.success('已恢复推荐默认值')
 }
 
+const currentTrainerProfiles = computed(() =>
+  catalog.selectedTrainerId ? profiles.forTrainer(catalog.selectedTrainerId) : [],
+)
+
+function openSaveProfile() {
+  if (!catalog.selectedTrainerId || !completeDefinitionsFor(catalog.selectedTrainerId).length) {
+    ElMessage.warning('完整参数目录尚未加载，暂时无法保存预设')
+    return
+  }
+  if (!profiles.profiles.length && !profiles.loading) {
+    void profiles.loadProfiles()
+  }
+  saveProfileVisible.value = true
+}
+
+function openProfilesDrawer() {
+  profilesVisible.value = true
+  void profiles.loadProfiles()
+}
+
+async function handleSaveProfileSubmit(payload: {
+  mode: 'create' | 'overwrite'
+  targetId?: string
+  name: string
+  description: string
+}) {
+  const trainerId = catalog.selectedTrainerId
+  const definitions = completeDefinitionsFor(trainerId)
+  if (!trainerId || !definitions.length) {
+    ElMessage.warning('完整参数目录尚未加载，暂时无法保存预设')
+    return
+  }
+  const profileDraft = draft.buildProfileDraft(trainerId, definitions)
+  const result =
+    payload.mode === 'overwrite' && payload.targetId
+      ? await profiles.updateProfile(payload.targetId, {
+          name: payload.name,
+          description: payload.description,
+          draft: profileDraft,
+          manifestHash: catalog.manifestHash,
+        })
+      : await profiles.saveProfile({
+          name: payload.name,
+          description: payload.description,
+          draft: profileDraft,
+          manifestHash: catalog.manifestHash,
+        })
+
+  if (result) {
+    saveProfileVisible.value = false
+    ElMessage.success(payload.mode === 'overwrite' ? `已覆盖保存预设“${result.name}”` : `已保存预设“${result.name}”`)
+  } else {
+    ElMessage.error(profiles.error || '保存训练预设失败')
+  }
+}
+
+async function handleLoadProfile(summary: TrainingProfileSummary) {
+  const fullProfile = await profiles.fetchProfile(summary.id)
+  if (!fullProfile) {
+    ElMessage.error(profiles.error || '加载训练预设失败')
+    return
+  }
+  if (!catalog.trainers.some((trainer) => trainer.id === fullProfile.trainerId)) {
+    ElMessage.error(`未找到训练器 ${fullProfile.trainerId}，无法加载该预设`)
+    return
+  }
+
+  profilesVisible.value = false
+  if (fullProfile.trainerId === catalog.selectedTrainerId) {
+    const definitions = completeDefinitionsFor(fullProfile.trainerId)
+    if (!definitions.length) {
+      ElMessage.warning('完整参数目录尚未加载，请稍后重试')
+      return
+    }
+    draft.applyDraft(
+      definitions,
+      fullProfile.draft,
+      catalog.manifestHash,
+      catalog.selectedTrainer?.datasetDefaults ?? {},
+    )
+    persistTrainerDraft(fullProfile.trainerId)
+    profiles.activeProfileId = fullProfile.id
+    ElMessage.success(`已加载预设“${fullProfile.name}”`)
+    return
+  }
+
+  pendingProfile = fullProfile
+  catalog.selectedTrainerId = fullProfile.trainerId
+  ElMessage.success(`已切换训练器并加载预设“${fullProfile.name}”`)
+}
+
+async function handleOverwriteProfile(summary: TrainingProfileSummary) {
+  const trainerId = catalog.selectedTrainerId
+  const definitions = completeDefinitionsFor(trainerId)
+  if (!trainerId || trainerId !== summary.trainerId || !definitions.length) {
+    ElMessage.warning('仅可覆盖与当前训练器一致的预设')
+    return
+  }
+  try {
+    await ElMessageBox.confirm(
+      `将使用当前训练配置覆盖预设“${summary.name}”。`,
+      '覆盖保存预设',
+      {
+        confirmButtonText: '确认覆盖',
+        cancelButtonText: '取消',
+        type: 'warning',
+        autofocus: false,
+      },
+    )
+  } catch {
+    return
+  }
+
+  const updated = await profiles.updateProfile(summary.id, {
+    draft: draft.buildProfileDraft(trainerId, definitions),
+    manifestHash: catalog.manifestHash,
+  })
+  if (updated) {
+    ElMessage.success(`已覆盖更新预设“${updated.name}”`)
+  } else {
+    ElMessage.error(profiles.error || '覆盖预设失败')
+  }
+}
+
+async function handleDeleteProfile(summary: TrainingProfileSummary) {
+  try {
+    await ElMessageBox.confirm(
+      `将永久删除训练预设“${summary.name}”，此操作无法撤销。`,
+      '删除训练预设',
+      {
+        confirmButtonText: '确认删除',
+        cancelButtonText: '取消',
+        type: 'warning',
+        autofocus: false,
+      },
+    )
+  } catch {
+    return
+  }
+
+  const deleted = await profiles.deleteProfile(summary.id)
+  if (deleted) {
+    ElMessage.success(`已删除预设“${summary.name}”`)
+  } else {
+    ElMessage.error(profiles.error || '删除预设失败')
+  }
+}
+
 function onBeforeUnload() {
   if (catalog.selectedTrainerId) persistTrainerDraft(catalog.selectedTrainerId)
 }
 
 onMounted(async () => {
+  void profiles.loadProfiles()
   await catalog.loadTrainers()
   if (disposed) return
   if (catalog.selectedTrainerId) {
@@ -659,6 +830,17 @@ onBeforeUnmount(() => {
 
       <div class="page-actions">
         <el-button text :icon="Search" @click="searchVisible = true">搜索参数</el-button>
+        <el-button
+          text
+          :icon="FolderAdd"
+          :disabled="!catalog.selectedTrainerId || hydrating"
+          @click="openSaveProfile"
+        >
+          保存预设
+        </el-button>
+        <el-button text :icon="FolderOpened" @click="openProfilesDrawer">
+          训练预设{{ profiles.profiles.length ? ` (${profiles.profiles.length})` : '' }}
+        </el-button>
         <el-button text :icon="Refresh" :loading="catalog.loading || devices.loading" @click="refreshCatalog">
           刷新
         </el-button>
@@ -994,6 +1176,33 @@ onBeforeUnmount(() => {
         @start="startTraining"
       />
     </el-drawer>
+
+    <ProfileManagerDrawer
+      v-model="profilesVisible"
+      :profiles="profiles.profiles"
+      :trainers="catalog.trainers"
+      :current-trainer-id="catalog.selectedTrainerId"
+      :active-profile-id="profiles.activeProfileId"
+      :loading="profiles.loading"
+      :saving="profiles.saving"
+      :error="profiles.error"
+      @load="handleLoadProfile"
+      @overwrite="handleOverwriteProfile"
+      @delete="handleDeleteProfile"
+      @refresh="profiles.loadProfiles()"
+      @create="profilesVisible = false; openSaveProfile()"
+    />
+
+    <SaveProfileDialog
+      v-model="saveProfileVisible"
+      :trainer-id="catalog.selectedTrainerId"
+      :trainer-title="catalog.selectedTrainer?.title || ''"
+      :default-name="draft.name"
+      :existing-profiles="currentTrainerProfiles"
+      :active-profile-id="profiles.activeProfileId"
+      :saving="profiles.saving"
+      @submit="handleSaveProfileSubmit"
+    />
 
     <ParamSearch v-model="searchVisible" />
   </section>

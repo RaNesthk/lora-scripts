@@ -145,6 +145,40 @@ export interface CompileResult {
   errors: ValidationMessage[]
 }
 
+export interface TrainingProfileSummary {
+  id: string
+  name: string
+  description: string
+  trainerId: string
+  outputName: string
+  manifestHash?: string | null
+  createdAt: string
+  updatedAt: string
+}
+
+export interface TrainingProfile extends TrainingProfileSummary {
+  version: number
+  draft: TrainDraft
+}
+
+export interface TrainingProfileListResponse {
+  profiles: TrainingProfileSummary[]
+}
+
+export interface TrainingProfileCreateRequest {
+  name: string
+  description?: string
+  draft: TrainDraft
+  manifestHash?: string
+}
+
+export interface TrainingProfileUpdateRequest {
+  name?: string
+  description?: string
+  draft?: TrainDraft
+  manifestHash?: string
+}
+
 export type JobState = 'created' | 'queued' | 'running' | 'succeeded' | 'failed' | 'terminating' | 'terminated' | 'canceled'
 
 export interface JobRecord {

@@ -41,6 +41,10 @@ import type {
   TrainerParamsResponse,
   TrainersResponse,
   TrainDraft,
+  TrainingProfile,
+  TrainingProfileCreateRequest,
+  TrainingProfileListResponse,
+  TrainingProfileUpdateRequest,
 } from './types'
 
 const API_BASE = import.meta.env.VITE_API_BASE || ''
@@ -141,6 +145,30 @@ export const apiClient = {
     return request<CompileResult>(`/api/v2/compile?persist=${persist}&validate_paths=${validatePaths}`, {
       method: 'POST',
       body: JSON.stringify(draft),
+    })
+  },
+  listProfiles(trainerId?: string) {
+    const query = trainerId ? `?trainer_id=${encodeURIComponent(trainerId)}` : ''
+    return request<TrainingProfileListResponse>(`/api/v2/profiles${query}`)
+  },
+  getProfile(profileId: string) {
+    return request<TrainingProfile>(`/api/v2/profiles/${encodeURIComponent(profileId)}`)
+  },
+  createProfile(payload: TrainingProfileCreateRequest) {
+    return request<TrainingProfile>('/api/v2/profiles', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    })
+  },
+  updateProfile(profileId: string, payload: TrainingProfileUpdateRequest) {
+    return request<TrainingProfile>(`/api/v2/profiles/${encodeURIComponent(profileId)}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    })
+  },
+  deleteProfile(profileId: string) {
+    return request<{ deleted: boolean; id: string }>(`/api/v2/profiles/${encodeURIComponent(profileId)}`, {
+      method: 'DELETE',
     })
   },
   startJob(draft: TrainDraft, options: { validatePaths?: boolean } = {}) {

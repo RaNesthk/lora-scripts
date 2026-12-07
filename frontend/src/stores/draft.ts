@@ -502,6 +502,68 @@ export const useDraftStore = defineStore('draft', {
       return !valuesEqual(current, baseline)
     },
 
+    applyDraft(
+      params: ParamDefinition[],
+      sourceDraft: TrainDraft,
+      manifestHash = '',
+      datasetDefaults: Record<string, unknown> = {},
+    ) {
+      const trainerId = sourceDraft.trainerId
+      const reconciled = reconcileParamRecords(
+        params,
+        cloneRecord(sourceDraft.modelAssets || {}),
+        cloneRecord(sourceDraft.params || {}),
+      )
+      const baseDataset = emptyDataset(datasetDefaults)
+      const incomingDataset = (sourceDraft.dataset || {}) as Partial<DatasetDraft>
+      const resolution: [number, number] =
+        Array.isArray(incomingDataset.resolution) && incomingDataset.resolution.length === 2
+          ? [Number(incomingDataset.resolution[0]), Number(incomingDataset.resolution[1])]
+          : baseDataset.resolution
+
+      this.compileResult = null
+      this.compileError = ''
+      this.compiledSignature = ''
+      this.storageError = ''
+      this.restoredFromStorage = false
+
+      this.name = typeof sourceDraft.name === 'string' && sourceDraft.name.trim() ? sourceDraft.name : 'aki_lora'
+      this.modelAssets = reconciled.modelAssets
+      this.params = reconciled.params
+      this.dataset = {
+        ...baseDataset,
+        ...incomingDataset,
+        resolution,
+      }
+      this.runtime = {
+        gpuIds: Array.isArray(sourceDraft.runtime?.gpuIds) ? [...sourceDraft.runtime.gpuIds] : [],
+        numCpuThreadsPerProcess: Number(sourceDraft.runtime?.numCpuThreadsPerProcess) || 8,
+      }
+      this.sample = restoreSample(sourceDraft.sample as StoredSampleDraft | undefined, resolution, trainerId)
+      this.manifestHash = manifestHash || this.manifestHash
+      this.hydratedTrainerId = trainerId
+    },
+
+    buildProfileDraft(trainerId: string, definitions: ParamDefinition[]): TrainDraft {
+      const sample = serializeSample(this.sample)
+      return {
+        trainerId,
+        name: this.name.trim(),
+        modelAssets: collectStoredOverrides(definitions, this.modelAssets, 'model'),
+        dataset: JSON.parse(JSON.stringify(this.dataset)) as Record<string, unknown>,
+        params: collectStoredOverrides(definitions, this.params, 'params'),
+        runtime: {
+          gpuIds: [...this.runtime.gpuIds],
+          numCpuThreadsPerProcess: this.runtime.numCpuThreadsPerProcess,
+        },
+        sample: {
+          ...sample,
+          everyNEpochs: sample.everyNEpochs ?? undefined,
+          everyNSteps: sample.everyNSteps ?? undefined,
+        },
+      }
+    },
+
     buildDraft(trainerId: string): TrainDraft {
       return {
         trainerId,

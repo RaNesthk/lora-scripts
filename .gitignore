@@ -21,6 +21,7 @@ train/*
 logs/*
 models/*
 config/runs/*
+config/profiles/*
 config/frontend-download.json
 config/app-settings.json*
 
