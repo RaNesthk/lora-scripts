@@ -1,6 +1,16 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { ArrowLeft, CopyDocument, Refresh, Search } from '@element-plus/icons-vue'
+import {
+  ArrowDown,
+  ArrowLeft,
+  ArrowUp,
+  Close,
+  CopyDocument,
+  Rank,
+  Refresh,
+  Search,
+  Top,
+} from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { useRoute, useRouter } from 'vue-router'
 
@@ -110,10 +120,38 @@ let suppressNextRouteDetailFocus = false
 let observedMetricJobId = ''
 let disposed = false
 
+const draggingJobId = ref('')
+const dropTarget = ref<{ jobId: string; position: 'before' | 'after' } | null>(null)
+
 const selected = computed(() => jobs.selectedJobFromList)
 const canTerminate = computed(
-  () => !!selected.value && TERMINATABLE_STATES.has(selected.value.state) && !jobs.terminating,
+  () => !!selected.value && TERMINATABLE_STATES.has(selected.value.state) && !jobs.isTerminatingJob(selected.value.id),
 )
+const queuedJobs = computed(() => jobs.queuedJobs)
+const canReorderQueue = computed(
+  () => !hasFilters.value && queuedJobs.value.length > 1 && !jobs.reordering,
+)
+const showGroupedQueue = computed(
+  () =>
+    !searchQuery.value.trim() &&
+    (stateFilter.value === 'all' || stateFilter.value === 'queued') &&
+    queuedJobs.value.length > 0,
+)
+const activeRunningJobs = computed(() =>
+  filteredJobs.value.filter((job) => job.state === 'running' || job.state === 'terminating'),
+)
+const otherJobs = computed(() =>
+  filteredJobs.value.filter(
+    (job) => job.state !== 'running' && job.state !== 'terminating' && job.state !== 'queued',
+  ),
+)
+const selectedQueueIndex = computed(() =>
+  selected.value ? queuedJobs.value.findIndex((item) => item.id === selected.value?.id) : -1,
+)
+const selectedQueuePosition = computed(() => {
+  if (!selected.value || selected.value.state !== 'queued') return undefined
+  return selected.value.queuePosition ?? (selectedQueueIndex.value >= 0 ? selectedQueueIndex.value + 1 : undefined)
+})
 
 const stateCounts = computed(() => {
   const counts = new Map<JobState, number>()
@@ -387,21 +425,84 @@ function isTerminal(state: JobState) {
   return TERMINAL_STATES.has(state)
 }
 
-async function confirmTermination() {
-  const job = selected.value
-  if (!job || !canTerminate.value) return
+function queuePositionLabel(job: JobRecord, index?: number): string {
+  const pos = job.queuePosition ?? (index !== undefined ? index + 1 : undefined)
+  return pos !== undefined ? `#${pos}` : '排队'
+}
 
+function resetDragState() {
+  draggingJobId.value = ''
+  dropTarget.value = null
+}
+
+function onQueueDragStart(jobId: string, event: DragEvent) {
+  if (!canReorderQueue.value) {
+    event.preventDefault()
+    return
+  }
+  draggingJobId.value = jobId
+  if (event.dataTransfer) {
+    event.dataTransfer.effectAllowed = 'move'
+    event.dataTransfer.setData('text/plain', jobId)
+  }
+}
+
+function onQueueDragOver(targetJobId: string, event: DragEvent) {
+  if (!canReorderQueue.value || !draggingJobId.value || draggingJobId.value === targetJobId) {
+    return
+  }
+  event.preventDefault()
+  if (event.dataTransfer) {
+    event.dataTransfer.dropEffect = 'move'
+  }
+  const rect = (event.currentTarget as HTMLElement).getBoundingClientRect()
+  const position = event.clientY < rect.top + rect.height / 2 ? 'before' : 'after'
+  dropTarget.value = { jobId: targetJobId, position }
+}
+
+async function onQueueDrop(targetJobId: string, event: DragEvent) {
+  event.preventDefault()
+  const sourceId = draggingJobId.value || event.dataTransfer?.getData('text/plain') || ''
+  const position = dropTarget.value?.jobId === targetJobId ? dropTarget.value.position : 'before'
+  resetDragState()
+  if (!sourceId || sourceId === targetJobId || !canReorderQueue.value) return
+
+  const ids = queuedJobs.value.map((item) => item.id)
+  const fromIndex = ids.indexOf(sourceId)
+  const rawTargetIndex = ids.indexOf(targetJobId)
+  if (fromIndex < 0 || rawTargetIndex < 0) return
+
+  let targetIndex = position === 'after' ? rawTargetIndex + 1 : rawTargetIndex
+  if (fromIndex < targetIndex) targetIndex -= 1
+  await jobs.moveQueuedJob(sourceId, targetIndex)
+}
+
+async function moveQueued(jobId: string, action: 'top' | 'up' | 'down') {
+  if (jobs.reordering) return
+  if (action === 'top') {
+    await jobs.moveQueuedJobToTop(jobId)
+  } else if (action === 'up') {
+    await jobs.moveQueuedJobBy(jobId, -1)
+  } else {
+    await jobs.moveQueuedJobBy(jobId, 1)
+  }
+}
+
+async function confirmTermination(targetJob?: JobRecord) {
+  const job = targetJob ?? selected.value
+  if (!job || !TERMINATABLE_STATES.has(job.state) || jobs.isTerminatingJob(job.id)) return
+
+  const isQueued = job.state === 'created' || job.state === 'queued'
   try {
-    const queueNotice =
-      job.state === 'created' || job.state === 'queued'
-        ? '该任务尚在排队，终止请求会立即提交，但状态仍需以后端确认为准。'
-        : '训练进程及其子进程将被停止。'
+    const queueNotice = isQueued
+      ? '该任务尚在排队，确认后将立即移出队列并终止，无需等待前置任务结束。'
+      : '训练进程及其子进程将被停止。'
     await ElMessageBox.confirm(
       `将停止“${displayName(job)}”。${queueNotice}这个操作无法撤销。`,
-      '确认终止任务？',
+      isQueued ? '确认终止排队任务？' : '确认终止任务？',
       {
         confirmButtonText: '终止任务',
-        cancelButtonText: '继续运行',
+        cancelButtonText: isQueued ? '保留排队' : '继续运行',
         type: 'warning',
         closeOnClickModal: false,
       },
@@ -410,8 +511,13 @@ async function confirmTermination() {
     return
   }
 
-  await jobs.terminateSelectedJob()
-  if (!jobs.error) ElMessage.success('已发送终止请求')
+  const result = await jobs.terminateJob(job.id)
+  if (!result) return
+  if (result.state === 'terminated') {
+    ElMessage.success(isQueued ? '排队任务已立即终止' : '任务已终止')
+  } else {
+    ElMessage.success('已发送终止请求')
+  }
 }
 
 onMounted(async () => {
@@ -569,8 +675,199 @@ watch(
             <el-button @click="clearFilters">清除筛选</el-button>
           </el-empty>
 
+          <div v-else-if="showGroupedQueue" class="job-groups">
+            <section v-if="stateFilter === 'all' && activeRunningJobs.length > 0" class="job-group" aria-label="正在运行的任务">
+              <header class="job-group-header">
+                <span>正在运行 · {{ activeRunningJobs.length }}</span>
+              </header>
+              <div class="job-card-list" role="list">
+                <article v-for="job in activeRunningJobs" :key="job.id" role="listitem">
+                  <button
+                    class="job-card"
+                    :class="{ selected: job.id === jobs.selectedJobId }"
+                    type="button"
+                    :aria-current="job.id === jobs.selectedJobId ? 'true' : undefined"
+                    @click="selectJob(job)"
+                  >
+                    <span class="job-card-heading">
+                      <span class="job-title-block">
+                        <strong>{{ displayName(job) }}</strong>
+                        <span class="job-id">{{ job.id }}</span>
+                      </span>
+                      <JobStateBadge :state="job.state" />
+                    </span>
+
+                    <span class="job-card-meta">
+                      <span>{{ job.trainerId }}</span>
+                      <time :datetime="job.createdAt" :title="formatFullTime(job.createdAt)">
+                        {{ formatTime(job.createdAt) }}
+                      </time>
+                    </span>
+
+                    <span class="job-card-footer">
+                      <span class="duration">{{ formatDuration(job) }}</span>
+                      <span v-if="job.exitCode !== undefined" class="exit-code">
+                        退出码 {{ job.exitCode }}
+                      </span>
+                    </span>
+                  </button>
+                </article>
+              </div>
+            </section>
+
+            <section class="job-group" aria-label="执行队列">
+              <header class="job-group-header">
+                <span>执行队列 · {{ queuedJobs.length }}</span>
+                <small v-if="canReorderQueue">可拖拽或按钮调序</small>
+              </header>
+              <div class="job-card-list queue-list" role="list">
+                <article
+                  v-for="(job, index) in queuedJobs"
+                  :key="job.id"
+                  class="queue-item"
+                  :class="{
+                    selected: job.id === jobs.selectedJobId,
+                    dragging: draggingJobId === job.id,
+                    'drop-before': dropTarget?.jobId === job.id && dropTarget?.position === 'before',
+                    'drop-after': dropTarget?.jobId === job.id && dropTarget?.position === 'after',
+                    reorderable: canReorderQueue,
+                  }"
+                  role="listitem"
+                  :draggable="canReorderQueue"
+                  @dragstart="onQueueDragStart(job.id, $event)"
+                  @dragover="onQueueDragOver(job.id, $event)"
+                  @drop="onQueueDrop(job.id, $event)"
+                  @dragend="resetDragState"
+                >
+                  <button
+                    class="job-card"
+                    :class="{ selected: job.id === jobs.selectedJobId }"
+                    type="button"
+                    :aria-current="job.id === jobs.selectedJobId ? 'true' : undefined"
+                    @click="selectJob(job)"
+                  >
+                    <span class="job-card-heading">
+                      <span class="job-title-block">
+                        <strong>{{ displayName(job) }}</strong>
+                        <span class="job-id">{{ job.id }}</span>
+                      </span>
+                      <span class="job-badges">
+                        <span class="queue-pos-pill" :title="`执行顺位 ${queuePositionLabel(job, index)}`">
+                          <el-icon v-if="canReorderQueue" class="drag-grip" aria-hidden="true"><Rank /></el-icon>
+                          {{ queuePositionLabel(job, index) }}
+                        </span>
+                        <JobStateBadge :state="job.state" />
+                      </span>
+                    </span>
+
+                    <span class="job-card-meta">
+                      <span>{{ job.trainerId }}</span>
+                      <time :datetime="job.createdAt" :title="formatFullTime(job.createdAt)">
+                        {{ formatTime(job.createdAt) }}
+                      </time>
+                    </span>
+
+                    <span class="job-card-footer">
+                      <span class="duration">{{ formatDuration(job) }}</span>
+                    </span>
+                  </button>
+
+                  <div class="queue-item-controls" role="group" :aria-label="`${displayName(job)} 队列操作`">
+                    <div v-if="queuedJobs.length > 1" class="queue-order-buttons">
+                      <el-button
+                        size="small"
+                        text
+                        :icon="Top"
+                        :disabled="index === 0 || jobs.reordering"
+                        :aria-label="`将 ${displayName(job)} 移到队首`"
+                        @click="moveQueued(job.id, 'top')"
+                      >
+                        置顶
+                      </el-button>
+                      <el-button
+                        size="small"
+                        text
+                        :icon="ArrowUp"
+                        :disabled="index === 0 || jobs.reordering"
+                        :aria-label="`上移 ${displayName(job)}`"
+                        @click="moveQueued(job.id, 'up')"
+                      >
+                        上移
+                      </el-button>
+                      <el-button
+                        size="small"
+                        text
+                        :icon="ArrowDown"
+                        :disabled="index === queuedJobs.length - 1 || jobs.reordering"
+                        :aria-label="`下移 ${displayName(job)}`"
+                        @click="moveQueued(job.id, 'down')"
+                      >
+                        下移
+                      </el-button>
+                    </div>
+                    <el-button
+                      size="small"
+                      text
+                      type="danger"
+                      :icon="Close"
+                      :loading="jobs.isTerminatingJob(job.id)"
+                      :aria-label="`立即终止 ${displayName(job)}`"
+                      @click="confirmTermination(job)"
+                    >
+                      终止
+                    </el-button>
+                  </div>
+                </article>
+              </div>
+            </section>
+
+            <section v-if="stateFilter === 'all' && otherJobs.length > 0" class="job-group" aria-label="历史与已结束任务">
+              <header class="job-group-header">
+                <span>历史任务 · {{ otherJobs.length }}</span>
+              </header>
+              <div class="job-card-list" role="list">
+                <article v-for="job in otherJobs" :key="job.id" role="listitem">
+                  <button
+                    class="job-card"
+                    :class="{ selected: job.id === jobs.selectedJobId }"
+                    type="button"
+                    :aria-current="job.id === jobs.selectedJobId ? 'true' : undefined"
+                    @click="selectJob(job)"
+                  >
+                    <span class="job-card-heading">
+                      <span class="job-title-block">
+                        <strong>{{ displayName(job) }}</strong>
+                        <span class="job-id">{{ job.id }}</span>
+                      </span>
+                      <JobStateBadge :state="job.state" />
+                    </span>
+
+                    <span class="job-card-meta">
+                      <span>{{ job.trainerId }}</span>
+                      <time :datetime="job.createdAt" :title="formatFullTime(job.createdAt)">
+                        {{ formatTime(job.createdAt) }}
+                      </time>
+                    </span>
+
+                    <span class="job-card-footer">
+                      <span class="duration">{{ formatDuration(job) }}</span>
+                      <span v-if="job.exitCode !== undefined" class="exit-code">
+                        退出码 {{ job.exitCode }}
+                      </span>
+                    </span>
+                  </button>
+                </article>
+              </div>
+            </section>
+          </div>
+
           <div v-else class="job-card-list" role="list">
-            <article v-for="job in filteredJobs" :key="job.id" role="listitem">
+            <article
+              v-for="job in filteredJobs"
+              :key="job.id"
+              :class="{ 'queue-item': job.state === 'queued', selected: job.state === 'queued' && job.id === jobs.selectedJobId }"
+              role="listitem"
+            >
               <button
                 class="job-card"
                 :class="{ selected: job.id === jobs.selectedJobId }"
@@ -583,7 +880,12 @@ watch(
                     <strong>{{ displayName(job) }}</strong>
                     <span class="job-id">{{ job.id }}</span>
                   </span>
-                  <JobStateBadge :state="job.state" />
+                  <span class="job-badges">
+                    <span v-if="job.state === 'queued'" class="queue-pos-pill">
+                      {{ queuePositionLabel(job) }}
+                    </span>
+                    <JobStateBadge :state="job.state" />
+                  </span>
                 </span>
 
                 <span class="job-card-meta">
@@ -600,6 +902,20 @@ watch(
                   </span>
                 </span>
               </button>
+
+              <div v-if="job.state === 'queued'" class="queue-item-controls" role="group" :aria-label="`${displayName(job)} 队列操作`">
+                <el-button
+                  size="small"
+                  text
+                  type="danger"
+                  :icon="Close"
+                  :loading="jobs.isTerminatingJob(job.id)"
+                  :aria-label="`立即终止 ${displayName(job)}`"
+                  @click="confirmTermination(job)"
+                >
+                  终止
+                </el-button>
+              </div>
             </article>
           </div>
         </div>
@@ -626,6 +942,14 @@ watch(
               <div class="detail-name-row">
                 <h2>{{ displayName(selected) }}</h2>
                 <JobStateBadge :state="selected.state" />
+                <el-tag
+                  v-if="selected.state === 'queued' && selectedQueuePosition !== undefined"
+                  size="small"
+                  effect="plain"
+                  type="primary"
+                >
+                  队列 #{{ selectedQueuePosition }}
+                </el-tag>
               </div>
               <div class="detail-id-row">
                 <span class="detail-id">任务 ID · {{ selected.id }}</span>
@@ -640,16 +964,44 @@ watch(
                 </el-button>
               </div>
             </div>
-            <el-button
-              v-if="!isTerminal(selected.state)"
-              type="danger"
-              plain
-              :disabled="!canTerminate"
-              :loading="jobs.terminating"
-              @click="confirmTermination"
-            >
-              {{ selected.state === 'terminating' ? '正在终止' : '终止任务' }}
-            </el-button>
+            <div class="detail-actions">
+              <div v-if="selected.state === 'queued' && queuedJobs.length > 1" class="detail-queue-actions">
+                <el-button
+                  size="small"
+                  :icon="Top"
+                  :disabled="selectedQueueIndex <= 0 || jobs.reordering"
+                  @click="moveQueued(selected.id, 'top')"
+                >
+                  置顶
+                </el-button>
+                <el-button
+                  size="small"
+                  :icon="ArrowUp"
+                  :disabled="selectedQueueIndex <= 0 || jobs.reordering"
+                  @click="moveQueued(selected.id, 'up')"
+                >
+                  上移
+                </el-button>
+                <el-button
+                  size="small"
+                  :icon="ArrowDown"
+                  :disabled="selectedQueueIndex < 0 || selectedQueueIndex >= queuedJobs.length - 1 || jobs.reordering"
+                  @click="moveQueued(selected.id, 'down')"
+                >
+                  下移
+                </el-button>
+              </div>
+              <el-button
+                v-if="!isTerminal(selected.state)"
+                type="danger"
+                plain
+                :disabled="!canTerminate"
+                :loading="jobs.isTerminatingJob(selected.id)"
+                @click="confirmTermination()"
+              >
+                {{ selected.state === 'terminating' ? '正在终止' : '终止任务' }}
+              </el-button>
+            </div>
           </header>
 
           <el-alert
@@ -740,6 +1092,10 @@ watch(
               </div>
             </div>
             <dl class="detail-list">
+              <template v-if="selected.state === 'queued' && selectedQueuePosition !== undefined">
+                <dt>队列顺位</dt>
+                <dd>第 {{ selectedQueuePosition }} 位（共 {{ queuedJobs.length }} 个排队中）</dd>
+              </template>
               <dt>Run ID</dt>
               <dd class="copy-field">
                 <span class="monospace" :title="selected.runId || '未记录'">{{ selected.runId || '—' }}</span>
@@ -2129,6 +2485,166 @@ watch(
 
   .job-detail {
     padding: 18px 14px 96px;
+  }
+
+  .detail-actions {
+    width: 100%;
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .detail-queue-actions {
+    justify-content: space-between;
+  }
+
+  .detail-actions > :deep(.el-button) {
+    width: 100%;
+  }
+}
+
+.job-groups {
+  display: grid;
+  gap: 14px;
+}
+
+.job-group {
+  display: grid;
+  gap: 6px;
+}
+
+.job-group-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 6px;
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.job-group-header small {
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.job-badges {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  gap: 5px;
+}
+
+.queue-pos-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  min-height: 20px;
+  padding: 0 6px;
+  border-radius: 5px;
+  background: var(--brand-soft);
+  color: var(--brand-strong);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 650;
+  line-height: 1;
+}
+
+.drag-grip {
+  font-size: 12px;
+  opacity: 0.75;
+}
+
+.queue-item {
+  position: relative;
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--surface) 70%, transparent);
+  transition:
+    background-color 140ms ease,
+    opacity 140ms ease,
+    box-shadow 140ms ease;
+}
+
+.queue-item.reorderable {
+  cursor: grab;
+}
+
+.queue-item.reorderable:active {
+  cursor: grabbing;
+}
+
+.queue-item.selected {
+  background: var(--surface-hover);
+}
+
+.queue-item.dragging {
+  opacity: 0.45;
+}
+
+.queue-item.drop-before::before,
+.queue-item.drop-after::after {
+  content: '';
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--brand);
+  pointer-events: none;
+  z-index: 3;
+}
+
+.queue-item.drop-before::before {
+  top: -4px;
+}
+
+.queue-item.drop-after::after {
+  bottom: -4px;
+}
+
+.queue-item-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  padding: 0 8px 8px;
+}
+
+.queue-order-buttons {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px;
+}
+
+.queue-item-controls :deep(.el-button) {
+  height: 24px;
+  padding: 0 6px;
+  margin-left: 0;
+  font-size: 12px;
+}
+
+.detail-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.detail-queue-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.detail-queue-actions :deep(.el-button) {
+  margin-left: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .queue-item {
+    transition: none;
   }
 }
 </style>

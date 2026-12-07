@@ -1,6 +1,6 @@
 from typing import Dict, List, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from mikazuki.compiler.models import CompileResult
 
@@ -14,6 +14,7 @@ class JobRecord(BaseModel):
     trainerId: str
     name: Optional[str] = None
     state: str = "created"
+    queuePosition: Optional[int] = None
     command: List[str] = Field(default_factory=list)
     env: Dict[str, str] = Field(default_factory=dict)
     artifacts: Dict[str, str] = Field(default_factory=dict)
@@ -27,6 +28,11 @@ class JobRecord(BaseModel):
 
 class JobListResponse(BaseModel):
     jobs: List[JobRecord] = Field(default_factory=list)
+
+
+class QueueReorderRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    jobIds: List[str] = Field(min_length=1)
 
 
 class JobStartResult(BaseModel):

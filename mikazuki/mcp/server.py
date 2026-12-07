@@ -196,12 +196,17 @@ def build_server(
 
     @server.tool(annotations=EDIT)
     async def terminate_training(job_id: Identifier) -> dict:
-        """Request termination of this queued/running job; poll until terminal. Does not save a checkpoint."""
+        """Terminate a queued job immediately (without waiting for earlier jobs) or request termination of a running job."""
         return await backend.request("POST", f"{API}/jobs/{_id(job_id)}/terminate")
+
+    @server.tool(annotations=WRITE)
+    async def reorder_training_queue(job_ids: Annotated[list[Identifier], Field(min_length=1)]) -> dict:
+        """Reorder queued training jobs by passing their job IDs in desired execution priority order."""
+        return await backend.request("PUT", f"{API}/jobs/queue", json={"jobIds": job_ids})
 
     @server.tool(annotations=READ)
     async def get_queue(limit: JobLimit = 200) -> dict:
-        """Snapshot active training/Caption jobs sharing the GPU slot. Not a FIFO or durable scheduling service.
+        """Snapshot active training/Caption jobs sharing the GPU slot. Queued training jobs are ordered by queuePosition.
 
         Each history scan is limited; historyMayBeTruncated flags possible omitted older active jobs.
         awaiting_review captions are returned separately because they do not occupy the GPU slot.
@@ -210,13 +215,25 @@ def build_server(
         captions = (await backend.request("GET", f"{API}/caption/jobs", params={"limit": limit}))["jobs"]
         train_terminal = {"succeeded", "failed", "terminated", "canceled"}
         caption_terminal = {"awaiting_review", "succeeded", "partial", "failed", "canceled", "interrupted"}
+        active_training = [job for job in training if job["state"] not in train_terminal]
+        active_training.sort(
+            key=lambda job: (
+                0 if job["state"] in {"running", "terminating"} else 1,
+                job.get("queuePosition") is None,
+                job.get("queuePosition") or 0,
+                job.get("createdAt") or "",
+            )
+        )
         return {
-            "training": [job for job in training if job["state"] not in train_terminal],
+            "training": active_training,
             "caption": [job for job in captions if job["state"] not in caption_terminal],
             "awaitingReview": [job for job in captions if job["state"] == "awaiting_review"],
             "historyMayBeTruncated": len(training) >= limit or len(captions) >= limit,
             "scanLimitPerKind": limit,
-            "scheduling": "One process-local GPU slot, no strict FIFO, priority, pause or restart recovery.",
+            "scheduling": (
+                "One process-local GPU slot; queued training jobs execute in reorderable queuePosition order "
+                "and can be terminated immediately without waiting for prior jobs. No pause or restart recovery."
+            ),
         }
 
     @server.tool(annotations=READ)

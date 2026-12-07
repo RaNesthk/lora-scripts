@@ -187,6 +187,7 @@ export interface JobRecord {
   trainerId: string
   name?: string
   state: JobState
+  queuePosition?: number
   command: string[]
   env?: Record<string, string>
   artifacts?: Record<string, string>
@@ -200,6 +201,10 @@ export interface JobRecord {
 
 export interface JobListResponse {
   jobs: JobRecord[]
+}
+
+export interface QueueReorderRequest {
+  jobIds: string[]
 }
 
 export interface JobStartResult {

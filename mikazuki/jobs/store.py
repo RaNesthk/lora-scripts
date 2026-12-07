@@ -65,6 +65,7 @@ class JobStore:
                 job = job.model_copy(
                     update={
                         "state": "failed",
+                        "queuePosition": None,
                         "endedAt": job.endedAt or _now(),
                         "errorMessage": "服务重启中断了训练任务。",
                     }

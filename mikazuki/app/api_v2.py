@@ -20,7 +20,12 @@ from mikazuki.jobs import get_job_runner, get_job_store
 from mikazuki.jobs.artifacts import JobArtifactError, read_job_artifacts
 from mikazuki.jobs.logs import read_log_from, tail_log
 from mikazuki.jobs.metrics import get_job_metrics_service, parse_tag_filter
-from mikazuki.jobs.models import TERMINAL_STATES
+from mikazuki.jobs.models import QueueReorderRequest, TERMINAL_STATES
+from mikazuki.jobs.runner import (
+    QueueJobNotFoundError,
+    QueueReorderConflictError,
+    QueueReorderError,
+)
 from mikazuki.storage.files import (
     IMAGE_EXTENSIONS,
     IMAGE_MEDIA_TYPES,
@@ -132,6 +137,27 @@ async def create_job(
 @router.get("/jobs")
 async def list_jobs(limit: int = Query(default=50, ge=1, le=200)):
     jobs = get_job_store().list_jobs(limit=limit)
+    return {"jobs": [job.model_dump(exclude_none=True) for job in jobs]}
+
+
+@router.get("/jobs/queue")
+async def get_job_queue():
+    jobs = get_job_runner().list_queued_jobs()
+    return {"jobs": [job.model_dump(exclude_none=True) for job in jobs]}
+
+
+@router.put("/jobs/queue")
+async def reorder_job_queue(payload: QueueReorderRequest):
+    try:
+        jobs = get_job_runner().reorder_queue(payload.jobIds)
+    except QueueJobNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except QueueReorderConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except QueueReorderError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(status_code=503, detail=f"failed to persist queue order: {exc}") from exc
     return {"jobs": [job.model_dump(exclude_none=True) for job in jobs]}
 
 
@@ -260,16 +286,17 @@ async def get_job_events(job_id: str):
 
     async def event_stream():
         cursor = 0
-        last_state = None
+        last_snapshot = None
         while True:
             job = get_job_store().get_job(job_id)
             if job is None:
                 yield _format_sse("state", {"state": "missing"})
                 break
 
-            if job.state != last_state:
+            snapshot = (job.state, job.queuePosition)
+            if snapshot != last_snapshot:
                 yield _format_sse("state", job.model_dump(exclude_none=True))
-                last_state = job.state
+                last_snapshot = snapshot
 
             cursor, lines = await asyncio.to_thread(read_log_from, job.logPath or "", cursor=cursor)
             for line in lines:

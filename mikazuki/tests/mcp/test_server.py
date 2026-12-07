@@ -179,17 +179,33 @@ class MCPServerTests(unittest.IsolatedAsyncioTestCase):
     async def test_queue_separates_review_from_active_gpu_work_and_flags_limit(self):
         async def handle(request):
             if request.url.path == "/api/v2/jobs":
-                return httpx.Response(200, json={"jobs": [{"id": "train_done", "state": "succeeded"}, {"id": "train_wait", "state": "queued"}]})
+                return httpx.Response(200, json={"jobs": [
+                    {"id": "train_done", "state": "succeeded"},
+                    {"id": "train_wait_2", "state": "queued", "queuePosition": 2},
+                    {"id": "train_wait_1", "state": "queued", "queuePosition": 1},
+                    {"id": "train_run", "state": "running"},
+                ]})
             return httpx.Response(200, json={"jobs": [{"id": "cap_review", "state": "awaiting_review"}, {"id": "cap_run", "state": "generating"}]})
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
             server = build_server(client=BackendClient(client=http))
-            blocks = content_blocks(await server.call_tool("get_queue", {"limit": 2}))
+            blocks = content_blocks(await server.call_tool("get_queue", {"limit": 4}))
         payload = json.loads(next(block.text for block in blocks if block.type == "text"))
-        self.assertEqual([job["id"] for job in payload["training"]], ["train_wait"])
+        self.assertEqual(
+            [job["id"] for job in payload["training"]],
+            ["train_run", "train_wait_1", "train_wait_2"],
+        )
         self.assertEqual([job["id"] for job in payload["caption"]], ["cap_run"])
         self.assertEqual([job["id"] for job in payload["awaitingReview"]], ["cap_review"])
         self.assertTrue(payload["historyMayBeTruncated"])
+
+    async def test_reorder_training_queue_calls_queue_endpoint(self):
+        self.response = {"jobs": [{"id": "job_b", "state": "queued", "queuePosition": 1}]}
+        await self.server.call_tool("reorder_training_queue", {"job_ids": ["job_b", "job_a"]})
+        request = self.requests[0]
+        self.assertEqual(request.method, "PUT")
+        self.assertEqual(request.url.path, "/api/v2/jobs/queue")
+        self.assertEqual(json.loads(request.content), {"jobIds": ["job_b", "job_a"]})
 
 
 if __name__ == "__main__":

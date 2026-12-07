@@ -181,6 +181,15 @@ export const apiClient = {
   listJobs(limit = 200) {
     return request<JobListResponse>(`/api/v2/jobs?limit=${limit}`)
   },
+  getJobQueue() {
+    return request<JobListResponse>('/api/v2/jobs/queue')
+  },
+  reorderJobQueue(jobIds: string[]) {
+    return request<JobListResponse>('/api/v2/jobs/queue', {
+      method: 'PUT',
+      body: JSON.stringify({ jobIds }),
+    })
+  },
   getJob(jobId: string) {
     return request<JobRecord>(`/api/v2/jobs/${encodeURIComponent(jobId)}`)
   },

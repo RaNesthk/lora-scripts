@@ -52,17 +52,20 @@ class JobStoreTests(unittest.TestCase):
 
     def test_nonterminal_job_is_failed_after_service_restart(self) -> None:
         store = JobStore(self.root)
-        store.create_job(_job(state="running"))
+        queued_job = _job(state="queued").model_copy(update={"queuePosition": 2})
+        store.create_job(queued_job)
 
         restarted = JobStore(self.root)
         loaded = restarted.get_job("job_run_persistence")
 
         self.assertEqual(loaded.state, "failed")
+        self.assertIsNone(loaded.queuePosition)
         self.assertIsNotNone(loaded.endedAt)
         self.assertIn("服务重启", loaded.errorMessage)
 
         restarted_again = JobStore(self.root)
         self.assertEqual(restarted_again.get_job("job_run_persistence").state, "failed")
+        self.assertIsNone(restarted_again.get_job("job_run_persistence").queuePosition)
 
     def test_corrupt_manifest_does_not_hide_valid_history(self) -> None:
         store = JobStore(self.root)

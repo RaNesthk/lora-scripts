@@ -13,6 +13,18 @@ export type JobStreamStatus = 'connecting' | 'live' | 'disconnected' | 'ended'
 let activeEvents: EventSource | null = null
 let activeJobId = ''
 let selectionVersion = 0
+let reorderVersion = 0
+
+export function reorderIdsByMove(orderedIds: string[], jobId: string, targetIndex: number): string[] {
+  const currentIndex = orderedIds.indexOf(jobId)
+  if (currentIndex < 0 || orderedIds.length <= 1) return [...orderedIds]
+  const clampedIndex = Math.max(0, Math.min(orderedIds.length - 1, Math.trunc(targetIndex)))
+  if (clampedIndex === currentIndex) return [...orderedIds]
+  const next = [...orderedIds]
+  const [item] = next.splice(currentIndex, 1)
+  next.splice(clampedIndex, 0, item)
+  return next
+}
 
 function isTerminal(state?: JobState) {
   return !!state && TERMINAL_STATES.includes(state)
@@ -36,7 +48,9 @@ export const useJobsStore = defineStore('jobs', {
     lastListLoadedAt: '',
     loading: false,
     starting: false,
+    reordering: false,
     terminating: false,
+    terminatingJobIds: [] as string[],
     error: '',
     startResult: null as JobStartResult | null,
   }),
@@ -44,6 +58,20 @@ export const useJobsStore = defineStore('jobs', {
     selectedJobFromList(state) {
       return state.jobs.find((job) => job.id === state.selectedJobId) || state.selectedJob
     },
+    queuedJobs(state): JobRecord[] {
+      return state.jobs
+        .filter((job) => job.state === 'queued')
+        .slice()
+        .sort((left, right) => {
+          const leftPos = left.queuePosition ?? Number.MAX_SAFE_INTEGER
+          const rightPos = right.queuePosition ?? Number.MAX_SAFE_INTEGER
+          if (leftPos !== rightPos) return leftPos - rightPos
+          const createdDiff = (left.createdAt || '').localeCompare(right.createdAt || '')
+          if (createdDiff !== 0) return createdDiff
+          return left.id.localeCompare(right.id)
+        })
+    },
+    isTerminatingJob: (state) => (jobId: string) => state.terminatingJobIds.includes(jobId),
   },
   actions: {
     async loadJobs(options: { silent?: boolean } = {}) {
@@ -282,14 +310,33 @@ export const useJobsStore = defineStore('jobs', {
       return this.startResult
     },
 
-    async terminateSelectedJob() {
-      if (!this.selectedJobId) return
-      const jobId = this.selectedJobId
-      this.terminating = true
+    syncLocalQueuePositions() {
+      const ordered = this.queuedJobs
+      ordered.forEach((job, index) => {
+        const nextPosition = index + 1
+        if (job.queuePosition !== nextPosition) {
+          const updated = { ...job, queuePosition: nextPosition }
+          this.patchJob(updated)
+          if (this.selectedJob?.id === updated.id) {
+            this.selectedJob = updated
+          }
+        }
+      })
+    },
+
+    async terminateJob(jobId: string): Promise<JobRecord | null> {
+      if (!jobId) return null
+      if (!this.terminatingJobIds.includes(jobId)) {
+        this.terminatingJobIds = [...this.terminatingJobIds, jobId]
+      }
+      this.terminating = this.terminatingJobIds.length > 0
       this.error = ''
       try {
         const terminatedJob = await apiClient.terminateJob(jobId)
         this.patchJob(terminatedJob)
+        if (terminatedJob.state !== 'queued') {
+          this.syncLocalQueuePositions()
+        }
         if (this.selectedJobId === jobId) {
           this.selectedJob = terminatedJob
           if (isTerminal(terminatedJob.state)) {
@@ -298,13 +345,109 @@ export const useJobsStore = defineStore('jobs', {
             void this.loadStaticLogs(jobId)
           }
         }
+        return terminatedJob
       } catch (error) {
-        if (this.selectedJobId === jobId) {
-          this.error = error instanceof Error ? error.message : String(error)
-        }
+        this.error = error instanceof Error ? error.message : String(error)
+        return null
       } finally {
-        this.terminating = false
+        this.terminatingJobIds = this.terminatingJobIds.filter((id) => id !== jobId)
+        this.terminating = this.terminatingJobIds.length > 0
       }
+    },
+
+    async terminateSelectedJob() {
+      if (!this.selectedJobId) return null
+      return this.terminateJob(this.selectedJobId)
+    },
+
+    async reorderQueue(jobIds: string[]): Promise<JobRecord[] | null> {
+      if (!jobIds.length) return null
+      const version = ++reorderVersion
+      const previousJobs = this.jobs.map((item) => ({ ...item }))
+      const previousSelectedJob = this.selectedJob ? { ...this.selectedJob } : null
+
+      this.reordering = true
+      this.error = ''
+
+      const requestedPositions = new Map<string, number>()
+      jobIds.forEach((id, index) => {
+        requestedPositions.set(id, index + 1)
+      })
+      let nextPos = jobIds.length + 1
+      for (const item of this.queuedJobs) {
+        if (!requestedPositions.has(item.id)) {
+          requestedPositions.set(item.id, nextPos++)
+        }
+      }
+
+      this.jobs = this.jobs.map((item) => {
+        const pos = requestedPositions.get(item.id)
+        if (pos !== undefined && item.state === 'queued') {
+          return { ...item, queuePosition: pos }
+        }
+        return item
+      })
+      if (this.selectedJob && this.selectedJob.state === 'queued') {
+        const pos = requestedPositions.get(this.selectedJob.id)
+        if (pos !== undefined) {
+          this.selectedJob = { ...this.selectedJob, queuePosition: pos }
+        }
+      }
+
+      try {
+        const response = await apiClient.reorderJobQueue(jobIds)
+        if (version !== reorderVersion) return response.jobs
+        const returnedIds = new Set(response.jobs.map((item) => item.id))
+        this.jobs = this.jobs.map((item) => {
+          if (item.state === 'queued' && !returnedIds.has(item.id) && item.queuePosition !== undefined) {
+            const copy = { ...item }
+            delete copy.queuePosition
+            return copy
+          }
+          return item
+        })
+        for (const updated of response.jobs) {
+          this.patchJob(updated)
+          if (this.selectedJob?.id === updated.id) {
+            this.selectedJob = updated
+          }
+        }
+        return response.jobs
+      } catch (error) {
+        if (version === reorderVersion) {
+          this.jobs = previousJobs
+          if (previousSelectedJob && this.selectedJob?.id === previousSelectedJob.id) {
+            this.selectedJob = previousSelectedJob
+          }
+          this.error = error instanceof Error ? error.message : String(error)
+          if (error instanceof ApiError && error.status === 409) {
+            void this.loadJobs({ silent: true })
+          }
+        }
+        return null
+      } finally {
+        if (version === reorderVersion) {
+          this.reordering = false
+        }
+      }
+    },
+
+    async moveQueuedJob(jobId: string, targetIndex: number): Promise<JobRecord[] | null> {
+      const orderedIds = this.queuedJobs.map((item) => item.id)
+      const nextIds = reorderIdsByMove(orderedIds, jobId, targetIndex)
+      if (nextIds.every((id, idx) => id === orderedIds[idx])) return null
+      return this.reorderQueue(nextIds)
+    },
+
+    async moveQueuedJobBy(jobId: string, delta: -1 | 1): Promise<JobRecord[] | null> {
+      const orderedIds = this.queuedJobs.map((item) => item.id)
+      const currentIndex = orderedIds.indexOf(jobId)
+      if (currentIndex < 0) return null
+      return this.moveQueuedJob(jobId, currentIndex + delta)
+    },
+
+    async moveQueuedJobToTop(jobId: string): Promise<JobRecord[] | null> {
+      return this.moveQueuedJob(jobId, 0)
     },
   },
 })
